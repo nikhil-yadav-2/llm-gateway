@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLM Gateway</title>
+<style>
+  :root { --bg:#f7f7f5; --card:#fff; --fg:#1d1d1f; --mut:#6e6e73; --line:#e3e3e0; --acc:#2f6fed; --ok:#1f9d55; --bad:#d64545; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#141416; --card:#1d1d20; --fg:#ececef; --mut:#9a9aa2; --line:#2e2e33; --acc:#6b9bff; --ok:#3ecf7a; --bad:#ff6b6b; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.45 system-ui, sans-serif; }
+  main { max-width: 1000px; margin: 0 auto; padding: 20px 16px 60px; }
+  h1 { font-size: 20px; margin: 0 0 4px; } h2 { font-size: 15px; margin: 28px 0 10px; }
+  .mut { color: var(--mut); } .ok { color: var(--ok); } .bad { color: var(--bad); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
+  input, textarea, select, button { font: inherit; color: inherit; }
+  input, textarea, select { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; width: 100%; }
+  textarea { font-family: ui-monospace, monospace; font-size: 13px; min-height: 90px; }
+  button { background: var(--acc); color: #fff; border: 0; border-radius: 8px; padding: 7px 14px; cursor: pointer; }
+  button.ghost { background: transparent; color: var(--acc); border: 1px solid var(--line); }
+  button.danger { background: transparent; color: var(--bad); border: 1px solid var(--line); }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; } @media (max-width: 700px) { .grid { grid-template-columns: 1fr; } }
+  label { display: block; font-size: 12px; color: var(--mut); margin-bottom: 4px; }
+  code { font-family: ui-monospace, monospace; font-size: 12.5px; background: var(--bg); padding: 2px 6px; border-radius: 6px; word-break: break-all; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; } th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--mut); font-weight: 500; } .scroll { overflow-x: auto; }
+</style>
+</head>
+<body>
+<main>
+  <h1>LLM Gateway</h1>
+  <div class="mut">One endpoint for every app: <code id="base"></code> · OpenAI format · <code>Authorization: Bearer &lt;client key&gt;</code> · <code>model: "auto"</code> uses the key's list in order.</div>
+
+  <div class="card" style="margin-top:16px" id="login">
+    <label>Admin key (GATEWAY_ADMIN_KEY in .env)</label>
+    <div class="row"><input id="adminKey" type="password" style="flex:1"><button onclick="saveAdmin()">Open</button></div>
+  </div>
+
+  <div id="app" hidden>
+    <h2>Client keys</h2>
+    <div id="keys"></div>
+    <div class="card">
+      <div class="row"><input id="newName" placeholder="new key name, e.g. tracker" style="flex:1"><button onclick="createKey()">Create key</button></div>
+    </div>
+
+    <h2>Usage · last 7 days</h2>
+    <div class="card scroll"><table id="stats"></table></div>
+
+    <h2>Recent requests</h2>
+    <div class="card scroll"><table id="reqs"></table></div>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+$('base').textContent = location.origin + '/v1';
+let admin = ''; try { admin = localStorage.getItem('gwAdmin') || ''; } catch {}
+let catalog = [];
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, { ...opts, headers: { 'X-Admin-Key': admin, 'Content-Type': 'application/json', ...(opts.headers || {}) } });
+  if (!r.ok) throw new Error((await r.text()).slice(0, 300));
+  return r.json();
+}
+function saveAdmin() { admin = $('adminKey').value.trim(); try { localStorage.setItem('gwAdmin', admin); } catch {} load(); }
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+async function load() {
+  try { await api('/admin/keys'); } catch { $('login').hidden = false; $('app').hidden = true; return; }
+  $('login').hidden = true; $('app').hidden = false;
+  api('/admin/models').then(c => {
+    catalog = Object.values(c).flatMap(p => p.models || []);
+    document.querySelectorAll('select.pick').forEach(fillPick);
+  });
+  renderKeys(); renderStats(); renderReqs();
+}
+function fillPick(sel) { sel.innerHTML = '<option value="">+ add model…</option>' + catalog.map(m => `<option>${esc(m)}</option>`).join(''); }
+
+async function renderKeys() {
+  const keys = await api('/admin/keys');
+  $('keys').innerHTML = keys.map(k => `
+    <div class="card" data-name="${esc(k.name)}">
+      <div class="row" style="justify-content:space-between">
+        <b style="font-size:15px">${esc(k.name)}</b>
+        <span class="${k.enabled ? 'ok' : 'bad'}">${k.enabled ? 'enabled' : 'disabled'}</span>
+      </div>
+      <div style="margin:8px 0"><code>${esc(k.key)}</code> <button class="ghost" onclick="navigator.clipboard.writeText('${esc(k.key)}')">copy</button></div>
+      <div class="grid">
+        <div><label>Models, in fallback order (one per line, provider/model)</label>
+          <textarea class="models">${esc(k.models.join('\n'))}</textarea>
+          <select class="pick" onchange="if(this.value){const t=this.closest('.card').querySelector('.models');t.value=(t.value.trim()?t.value.trim()+'\n':'')+this.value;this.value=''}"></select></div>
+        <div><label>Timeout per model (seconds)</label><input class="timeout" type="number" value="${k.timeout_s}">
+          <label style="margin-top:10px">Note</label><input class="note" value="${esc(k.note)}">
+          <div class="row" style="margin-top:14px">
+            <button onclick="saveKey(this)">Save</button>
+            <button class="ghost" onclick="toggleKey(this, ${k.enabled ? 0 : 1})">${k.enabled ? 'Disable' : 'Enable'}</button>
+            <button class="danger" onclick="deleteKey('${esc(k.name)}')">Delete</button>
+          </div></div>
+      </div>
+    </div>`).join('') || '<div class="card mut">No keys yet.</div>';
+  document.querySelectorAll('select.pick').forEach(fillPick);
+}
+function cardData(btn) {
+  const c = btn.closest('.card');
+  return { name: c.dataset.name, models: c.querySelector('.models').value.split('\n').map(s => s.trim()).filter(Boolean),
+           timeout_s: +c.querySelector('.timeout').value || 60, note: c.querySelector('.note').value };
+}
+async function saveKey(btn) { try { await api('/admin/keys', { method: 'POST', body: JSON.stringify(cardData(btn)) }); renderKeys(); } catch (e) { alert(e.message); } }
+async function toggleKey(btn, enabled) { await api('/admin/keys', { method: 'POST', body: JSON.stringify({ ...cardData(btn), enabled }) }); renderKeys(); }
+async function deleteKey(name) { if (confirm(`Delete key "${name}"? Apps using it stop working.`)) { await api('/admin/keys/' + encodeURIComponent(name), { method: 'DELETE' }); renderKeys(); } }
+async function createKey() { const name = $('newName').value.trim(); if (!name) return; await api('/admin/keys', { method: 'POST', body: JSON.stringify({ name, models: [] }) }); $('newName').value = ''; renderKeys(); }
+
+async function renderStats() {
+  const s = await api('/admin/stats');
+  $('stats').innerHTML = '<tr><th>Key</th><th>Model</th><th>Requests</th><th>OK</th><th>Avg</th><th>p95</th></tr>' +
+    (s.map(r => `<tr><td>${esc(r.key)}</td><td>${esc(r.model)}</td><td>${r.requests}</td><td>${r.ok}</td><td>${(r.avg_ms / 1000).toFixed(1)}s</td><td>${(r.p95_ms / 1000).toFixed(1)}s</td></tr>`).join('')
+     || '<tr><td colspan="6" class="mut">No requests yet.</td></tr>');
+}
+async function renderReqs() {
+  const rs = await api('/admin/requests?limit=50');
+  $('reqs').innerHTML = '<tr><th>Time</th><th>Key</th><th>Served by</th><th>Latency</th><th>Tokens in/out</th><th>Fallbacks</th></tr>' +
+    (rs.map(r => `<tr><td>${esc(r.ts.slice(5).replace('T', ' '))}</td><td>${esc(r.key_name)}</td>
+      <td class="${r.ok ? '' : 'bad'}">${esc(r.served_by || 'failed')}</td><td>${(r.latency_ms / 1000).toFixed(1)}s</td>
+      <td>${r.prompt_tokens ?? '-'} / ${r.completion_tokens ?? '-'}</td>
+      <td class="mut">${r.attempts.filter(a => !a.ok).map(a => esc(a.model + ': ' + (a.error || '').slice(0, 80))).join('<br>')}</td></tr>`).join('')
+     || '<tr><td colspan="6" class="mut">No requests yet.</td></tr>');
+}
+load(); setInterval(() => { if (!$('app').hidden) { renderStats(); renderReqs(); } }, 10000);
+</script>
+</body>
+</html>

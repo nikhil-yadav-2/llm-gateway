@@ -1,0 +1,12 @@
+[Unit]
+Description=LLM gateway (one OpenAI-compatible endpoint, per-app keys, fallback)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/Desktop/llm-gateway
+ExecStart=%h/.local/bin/uv run python gateway.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

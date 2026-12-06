@@ -1,0 +1,65 @@
+# LLM gateway
+
+One OpenAI-compatible endpoint for all my apps. Each app gets a client key; the key decides
+which models it may use and in which order. If a model times out, is rate limited, errors or
+is offline, the gateway tries the next one.
+
+```
+App ──(Bearer gk-…)──> gateway :4000/v1 ──> groq/…  ──fails──> gemini/…  ──fails──> ollama/…
+```
+
+## Run
+
+```
+uv run python gateway.py            # http://0.0.0.0:4000, UI at /
+```
+
+As a service (starts on boot):
+
+```
+cp llm-gateway.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now llm-gateway
+journalctl --user -u llm-gateway -f
+```
+
+## Configure
+
+`.env` (not committed):
+
+```
+GATEWAY_ADMIN_KEY=...      # opens the UI and /admin API
+GROQ_API_KEY=...           # free: console.groq.com
+GEMINI_API_KEY=...         # free: aistudio.google.com
+OPENROUTER_API_KEY=...     # optional
+OLLAMA_URL=http://localhost:11434
+```
+
+Keys and models: open `http://<pc>:4000/`, enter the admin key, create a key per app and list its
+models in fallback order, one per line, as `provider/model`:
+
+```
+groq/llama-3.3-70b-versatile
+gemini/gemini-2.5-flash
+ollama/qwen3-4b-8k
+```
+
+## Use from any app
+
+```python
+from openai import OpenAI
+llm = OpenAI(base_url="http://localhost:4000/v1", api_key="gk-…")
+r = llm.chat.completions.create(model="auto", messages=[{"role": "user", "content": "hi"}])
+print(r.model)   # which model answered
+```
+
+- `model: "auto"`: the key's list, in order, with fallback.
+- `model: "gemini/gemini-2.5-flash"`: only that model (must be in the key's list).
+- Tools / function calling pass through unchanged. Streaming is not supported yet (responses are complete).
+- Response extra field `gateway.attempts` and header `X-Served-By` show what was tried.
+
+## Admin API (header `X-Admin-Key`)
+
+`GET/POST /admin/keys`, `DELETE /admin/keys/{name}`, `GET /admin/models` (what each provider offers),
+`GET /admin/requests` (log), `GET /admin/stats` (per key/model success and latency, 7 days).
+
+A model that returns HTTP 429 is skipped until its `Retry-After` (default 60 s).
