@@ -38,7 +38,7 @@ Keys and models: open `http://<pc>:4000/`, enter the admin key, create a key per
 models in fallback order, one per line, as `provider/model`:
 
 ```
-groq/llama-3.3-70b-versatile
+groq/openai/gpt-oss-120b
 gemini/gemini-2.5-flash
 ollama/qwen3-4b-8k
 ```
@@ -62,4 +62,4 @@ print(r.model)   # which model answered
 `GET/POST /admin/keys`, `DELETE /admin/keys/{name}`, `GET /admin/models` (what each provider offers),
 `GET /admin/requests` (log), `GET /admin/stats` (per key/model success and latency, 7 days).
 
-A model that returns HTTP 429 is skipped until its `Retry-After` (default 60 s).
+Rate limits (HTTP 429): the gateway waits the time the provider asks for (up to `GATEWAY_MAX_RATE_WAIT`, 30 s) and retries; longer waits fall back to the next model.

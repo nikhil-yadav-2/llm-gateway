@@ -9,8 +9,10 @@ gateway only swaps the base URL, the API key and the model name.
 
   uv run python gateway.py          # http://0.0.0.0:4000  (UI at /)
 """
+import asyncio
 import json
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -43,6 +45,23 @@ PROVIDERS = {
     "ollama": (os.environ.get("OLLAMA_URL", "http://localhost:11434") + "/v1", "ollama"),
 }
 COOLDOWN: dict[str, float] = {}  # model -> time until which it is skipped (after a rate limit)
+MAX_WAIT = float(os.environ.get("GATEWAY_MAX_RATE_WAIT", "30"))  # wait this long for a rate limit to clear, then fall back
+
+
+class RateLimited(RuntimeError):
+    def __init__(self, msg: str, wait: float):
+        super().__init__(msg)
+        self.wait = wait
+
+
+def retry_after(r: httpx.Response) -> float:
+    """Seconds the provider asks us to wait: Retry-After header, or 'try again in 1.64s' / '1m2.5s' in the body."""
+    try:
+        return float(r.headers.get("retry-after") or "x")
+    except ValueError:
+        pass
+    m = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", r.text)
+    return (int(m.group(1) or 0) * 60 + float(m.group(2))) if m else 60.0
 
 # ---------------------------------------------------------------- storage
 
@@ -89,8 +108,9 @@ async def call_model(client: httpx.AsyncClient, model: str, body: dict, timeout:
     r = await client.post(f"{base}/chat/completions", json={**body, "model": name, "stream": False},
                           headers={"Authorization": f"Bearer {api_key}"}, timeout=timeout)
     if r.status_code == 429:
-        wait = float(r.headers.get("retry-after", 0) or 0) or 60
+        wait = retry_after(r)
         COOLDOWN[model] = time.time() + min(wait, 3600)
+        raise RateLimited(f"HTTP 429 (retry in {wait:.1f}s): {r.text[:200]}", wait)
     if r.status_code >= 400:
         raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
     return r.json()
@@ -108,18 +128,24 @@ async def complete(key: dict, body: dict) -> tuple[dict, list[dict]]:
     attempts = []
     async with httpx.AsyncClient() as client:
         for model in chain:
-            if COOLDOWN.get(model, 0) > time.time():
-                attempts.append({"model": model, "ok": False, "ms": 0, "error": "skipped: rate limited"})
-                continue
-            t = time.perf_counter()
-            try:
-                resp = await call_model(client, model, body, key["timeout_s"])
-                attempts.append({"model": model, "ok": True, "ms": int((time.perf_counter() - t) * 1000)})
-                resp["model"] = model
-                return resp, attempts
-            except Exception as e:  # timeout, rate limit, 5xx, bad request for this model, offline...
-                msg = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
-                attempts.append({"model": model, "ok": False, "ms": int((time.perf_counter() - t) * 1000), "error": msg[:300]})
+            for _try in range(3):
+                left = COOLDOWN.get(model, 0) - time.time()
+                if left > MAX_WAIT:
+                    attempts.append({"model": model, "ok": False, "ms": 0, "error": f"skipped: rate limited for {left:.0f}s"})
+                    break
+                if left > 0:  # short rate limit: waiting is cheaper than a worse model
+                    await asyncio.sleep(left)
+                t = time.perf_counter()
+                try:
+                    resp = await call_model(client, model, body, key["timeout_s"])
+                    attempts.append({"model": model, "ok": True, "ms": int((time.perf_counter() - t) * 1000)})
+                    resp["model"] = model
+                    return resp, attempts
+                except Exception as e:  # timeout, rate limit, 5xx, bad request for this model, offline...
+                    msg = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+                    attempts.append({"model": model, "ok": False, "ms": int((time.perf_counter() - t) * 1000), "error": msg[:300]})
+                    if not isinstance(e, RateLimited):
+                        break
     raise HTTPException(502, {"message": "all models failed", "attempts": attempts})
 
 
