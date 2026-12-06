@@ -43,6 +43,14 @@ gemini/gemini-2.5-flash
 ollama/qwen3-4b-8k
 ```
 
+## Claude (opt-in)
+
+`claude/haiku`, `claude/sonnet`, `claude/opus` run Claude through the Claude Code CLI with its saved login
+(no API key; counts toward your Claude plan). Only keys that list a `claude/...` model use it. It runs with
+no tools of its own, no settings and no CLAUDE.md, and answers in OpenAI tool-call format, so tool calling
+works like any other provider. About 5 s per model step; set `GATEWAY_CLAUDE_TIMEOUT` (120 s) and
+`GATEWAY_CLAUDE_PARALLEL` (2) in `.env`.
+
 ## Use from any app
 
 ```python

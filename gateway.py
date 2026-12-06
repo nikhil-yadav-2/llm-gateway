@@ -14,6 +14,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import time
 from pathlib import Path
@@ -43,7 +44,13 @@ PROVIDERS = {
     "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai", os.environ.get("GEMINI_API_KEY")),
     "openrouter": ("https://openrouter.ai/api/v1", os.environ.get("OPENROUTER_API_KEY")),
     "ollama": (os.environ.get("OLLAMA_URL", "http://localhost:11434") + "/v1", "ollama"),
+    # Claude through the Claude Code CLI and its saved login (no API key). Opt-in: only keys that list
+    # claude/<model> use it. Models: claude/haiku, claude/sonnet, claude/opus.
+    "claude": ("cli", "cli"),
 }
+CLAUDE_BIN = os.environ.get("CLAUDE_BIN") or shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
+CLAUDE_TIMEOUT = float(os.environ.get("GATEWAY_CLAUDE_TIMEOUT", "120"))  # per step, on top of the key's timeout
+CLAUDE_SLOTS = asyncio.Semaphore(int(os.environ.get("GATEWAY_CLAUDE_PARALLEL", "2")))
 COOLDOWN: dict[str, float] = {}  # model -> time until which it is skipped (after a rate limit)
 MAX_WAIT = float(os.environ.get("GATEWAY_MAX_RATE_WAIT", "30"))  # wait this long for a rate limit to clear, then fall back
 
@@ -100,8 +107,101 @@ def split(model: str):
     return provider, name
 
 
+# ---------------------------------------------------------------- Claude via Claude Code CLI
+
+CLAUDE_SYSTEM = """You are the model behind an OpenAI-style chat API, used by an application. You have NO tools in this
+session: never try to call or use anything directly. The only way to run a function is to list it in "tool_calls".
+The application gives you a conversation and a list of functions it can run. Reply with JSON:
+- To call functions: put them in "tool_calls" as {"name", "arguments"}; the application runs them and
+  sends the results back to you in the next turn. Leave "content" empty or short.
+- When you have what you need: put the final reply for the user in "content" and leave "tool_calls" empty.
+Act on the user's request directly; never ask for confirmation unless the request is ambiguous.
+Follow the application's own instructions (APPLICATION SYSTEM PROMPT) for behaviour and style."""
+
+CLAUDE_SCHEMA = json.dumps({"type": "object", "required": ["content", "tool_calls"], "properties": {
+    "content": {"type": "string"},
+    "tool_calls": {"type": "array", "items": {"type": "object", "required": ["name", "arguments"],
+                                              "properties": {"name": {"type": "string"}, "arguments": {"type": "object"}}}}}})
+
+
+def _text(c) -> str:
+    if isinstance(c, list):  # OpenAI content parts
+        return "\n".join(p.get("text", "") for p in c if isinstance(p, dict))
+    return c or ""
+
+
+def claude_prompt(body: dict) -> str:
+    """Render an OpenAI chat request (messages + tools) as one prompt."""
+    system, lines, names = [], [], {}
+    for m in body.get("messages", []):
+        role = m.get("role")
+        if role == "system":
+            system.append(_text(m.get("content")))
+        elif role == "user":
+            lines.append(f"[user] {_text(m.get('content'))}")
+        elif role == "assistant":
+            if _text(m.get("content")).strip():
+                lines.append(f"[assistant] {_text(m.get('content'))}")
+            for c in m.get("tool_calls") or []:
+                f = c.get("function", {})
+                names[c.get("id")] = f.get("name")
+                lines.append(f"[assistant called] {f.get('name')}({f.get('arguments') or '{}'})")
+        elif role == "tool":
+            name = names.get(m.get("tool_call_id")) or m.get("name") or m.get("tool_name") or "tool"
+            lines.append(f"[result of {name}] {_text(m.get('content'))}")
+    tools = [t.get("function", t) for t in body.get("tools") or []]
+    parts = []
+    if system:
+        parts.append("APPLICATION SYSTEM PROMPT:\n" + "\n".join(system))
+    if tools:
+        parts.append("FUNCTIONS:\n" + json.dumps(tools))
+    else:
+        parts.append("FUNCTIONS: none (always answer in content).")
+    parts.append("CONVERSATION:\n" + "\n".join(lines))
+    return "\n\n".join(parts)
+
+
+async def call_claude(name: str, body: dict, timeout: float) -> dict:
+    """One model step through `claude -p` (structured output). Returns an OpenAI chat completion."""
+    cwd = DB.parent / "claude-cwd"  # empty dir: no project files or CLAUDE.md
+    cwd.mkdir(parents=True, exist_ok=True)
+    args = [CLAUDE_BIN, "-p", "--model", name, "--tools", "", "--strict-mcp-config", "--no-session-persistence",
+            "--setting-sources", "", "--output-format", "json", "--system-prompt", CLAUDE_SYSTEM,
+            "--json-schema", CLAUDE_SCHEMA]
+    env = {**os.environ, "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"}
+    async with CLAUDE_SLOTS:
+        proc = await asyncio.create_subprocess_exec(*args, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE,
+                                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(claude_prompt(body).encode()), min(timeout, CLAUDE_TIMEOUT))
+        except asyncio.TimeoutError:
+            proc.kill()
+            raise TimeoutError(f"claude took over {min(timeout, CLAUDE_TIMEOUT):.0f}s")
+    try:
+        d = json.loads(out)
+    except ValueError:
+        raise RuntimeError(f"claude CLI failed (exit {proc.returncode}): {(err or out).decode()[:300]}")
+    so = d.get("structured_output")
+    if d.get("is_error") or not isinstance(so, dict):
+        raise RuntimeError(f"claude error: {str(d.get('result') or d.get('subtype'))[:300]}")
+    calls = [{"id": f"call_{secrets.token_hex(6)}", "type": "function",
+              "function": {"name": c["name"], "arguments": json.dumps(c.get("arguments") or {})}}
+             for c in so.get("tool_calls") or []]
+    msg = {"role": "assistant", "content": so.get("content") or ("" if calls else "(no answer)")}
+    if calls:
+        msg["tool_calls"] = calls
+    u = d.get("usage") or {}
+    prompt = (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0)
+    return {"id": d.get("session_id"), "object": "chat.completion", "created": int(time.time()),
+            "choices": [{"index": 0, "message": msg, "finish_reason": "tool_calls" if calls else "stop"}],
+            "usage": {"prompt_tokens": prompt, "completion_tokens": u.get("output_tokens") or 0,
+                      "total_tokens": prompt + (u.get("output_tokens") or 0)}}
+
+
 async def call_model(client: httpx.AsyncClient, model: str, body: dict, timeout: float) -> dict:
     provider, name = split(model)
+    if provider == "claude":
+        return await call_claude(name, body, timeout)
     base, api_key = PROVIDERS[provider]
     if not api_key:
         raise RuntimeError(f"no API key for {provider} (set {provider.upper()}_API_KEY in .env)")
@@ -243,6 +343,10 @@ async def catalog():
     out = {}
     async with httpx.AsyncClient(timeout=10) as client:
         for p, (base, k) in PROVIDERS.items():
+            if p == "claude":
+                out[p] = ({"models": ["claude/haiku", "claude/sonnet", "claude/opus"]} if os.path.exists(CLAUDE_BIN)
+                          else {"error": "claude CLI not found"})
+                continue
             if not k:
                 out[p] = {"error": "no API key"}
                 continue
