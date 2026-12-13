@@ -90,6 +90,9 @@ async function renderKeys() {
           <textarea class="models">${esc(k.models.join('\n'))}</textarea>
           <select class="pick" onchange="if(this.value){const t=this.closest('.card').querySelector('.models');t.value=(t.value.trim()?t.value.trim()+'\n':'')+this.value;this.value=''}"></select></div>
         <div><label>Timeout per model (seconds)</label><input class="timeout" type="number" value="${k.timeout_s}">
+          <label style="margin-top:10px">Rate limit (requests per window, 0 = none)</label>
+          <div class="row"><input class="rlimit" type="number" min="0" value="${k.rate_limit ?? 0}" style="width:90px">
+            <span class="mut">per</span><input class="rwin" type="number" min="1" value="${k.rate_window_min ?? 30}" style="width:90px"><span class="mut">min</span></div>
           <label style="margin-top:10px">Note</label><input class="note" value="${esc(k.note)}">
           <div class="row" style="margin-top:14px">
             <button onclick="saveKey(this)">Save</button>
@@ -103,7 +106,8 @@ async function renderKeys() {
 function cardData(btn) {
   const c = btn.closest('.card');
   return { name: c.dataset.name, models: c.querySelector('.models').value.split('\n').map(s => s.trim()).filter(Boolean),
-           timeout_s: +c.querySelector('.timeout').value || 60, note: c.querySelector('.note').value };
+           timeout_s: +c.querySelector('.timeout').value || 60, note: c.querySelector('.note').value,
+           rate_limit: +c.querySelector('.rlimit').value || 0, rate_window_min: +c.querySelector('.rwin').value || 30 };
 }
 async function saveKey(btn) { try { await api('/admin/keys', { method: 'POST', body: JSON.stringify(cardData(btn)) }); renderKeys(); } catch (e) { alert(e.message); } }
 async function toggleKey(btn, enabled) { await api('/admin/keys', { method: 'POST', body: JSON.stringify({ ...cardData(btn), enabled }) }); renderKeys(); }

@@ -89,6 +89,10 @@ def db():
     con = sqlite3.connect(DB)
     con.row_factory = sqlite3.Row
     con.executescript(SCHEMA)
+    if "rate_limit" not in {r[1] for r in con.execute("PRAGMA table_info(keys)")}:
+        # Per-app cap: at most rate_limit requests per rate_window_min (0 = no cap).
+        con.execute("ALTER TABLE keys ADD COLUMN rate_limit INTEGER NOT NULL DEFAULT 0")
+        con.execute("ALTER TABLE keys ADD COLUMN rate_window_min INTEGER NOT NULL DEFAULT 30")
     return con
 
 
@@ -271,6 +275,13 @@ def admin(x_admin_key: str = Header("")):
 @app.post("/v1/chat/completions")
 async def chat(request: Request, key: dict = Depends(client_key)):
     body = await request.json()
+    if key.get("rate_limit"):
+        since = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - key["rate_window_min"] * 60))
+        with db() as con:
+            used = con.execute("SELECT count(*) FROM requests WHERE key_name=? AND ts>=?", (key["name"], since)).fetchone()[0]
+        if used >= key["rate_limit"]:
+            raise HTTPException(429, f"rate limit for '{key['name']}': {key['rate_limit']} requests "
+                                     f"per {key['rate_window_min']} min")
     t = time.perf_counter()
     resp, attempts, err = None, [], None
     try:
@@ -307,7 +318,7 @@ def list_keys():
 
 @app.post("/admin/keys", dependencies=[Depends(admin)])
 async def save_key(request: Request):
-    """Create or update a key: {name, models: [...], timeout_s?, enabled?, note?}. New keys get a random secret."""
+    """Create or update a key: {name, models: [...], timeout_s?, enabled?, note?, rate_limit?, rate_window_min?}. New keys get a random secret."""
     b = await request.json()
     name = (b.get("name") or "").strip()
     if not name:
@@ -321,13 +332,15 @@ async def save_key(request: Request):
         cur = con.execute("SELECT * FROM keys WHERE name=?", (name,)).fetchone()
         if cur:
             cur = key_row(cur)
-            con.execute("UPDATE keys SET models=?, timeout_s=?, enabled=?, note=? WHERE name=?",
+            con.execute("UPDATE keys SET models=?, timeout_s=?, enabled=?, note=?, rate_limit=?, rate_window_min=? WHERE name=?",
                         (json.dumps(b.get("models", cur["models"])), b.get("timeout_s", cur["timeout_s"]),
-                         int(b.get("enabled", cur["enabled"])), b.get("note", cur["note"]), name))
+                         int(b.get("enabled", cur["enabled"])), b.get("note", cur["note"]),
+                         int(b.get("rate_limit", cur["rate_limit"])), int(b.get("rate_window_min", cur["rate_window_min"])), name))
         else:
-            con.execute("INSERT INTO keys (name,key,models,timeout_s,note,created) VALUES (?,?,?,?,?,?)",
+            con.execute("INSERT INTO keys (name,key,models,timeout_s,note,created,rate_limit,rate_window_min) VALUES (?,?,?,?,?,?,?,?)",
                         (name, "gk-" + secrets.token_urlsafe(24), json.dumps(b.get("models", [])),
-                         b.get("timeout_s", 60), b.get("note", ""), time.strftime("%Y-%m-%dT%H:%M")))
+                         b.get("timeout_s", 60), b.get("note", ""), time.strftime("%Y-%m-%dT%H:%M"),
+                         int(b.get("rate_limit", 0)), int(b.get("rate_window_min", 30))))
         return key_row(con.execute("SELECT * FROM keys WHERE name=?", (name,)).fetchone())
 
 
