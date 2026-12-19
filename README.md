@@ -8,6 +8,35 @@ is offline, the gateway tries the next one.
 App ──(Bearer gk-…)──> gateway :4000/v1 ──> groq/…  ──fails──> gemini/…  ──fails──> ollama/…
 ```
 
+## Quick start (team)
+
+1. Install [uv](https://docs.astral.sh/uv/) and, for Claude models, [Claude Code](https://claude.com/claude-code). Sign in to Claude once by running `claude`.
+   Each person uses their own Claude login; don't share one subscription.
+2. Clone this repo and create `.env` with an admin key you make up yourself, a long random string:
+
+   ```
+   python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+   ```
+
+   ```
+   GATEWAY_ADMIN_KEY=<paste it here>
+   ```
+
+   Add provider keys too if you have them (see Configure).
+3. Start it: `uv run python gateway.py`
+4. Open the UI at `http://localhost:4000`, from another device use `http://<this machine's IP>:4000`, and enter the admin key.
+5. Create a client key: give it a name, pick models from the dropdown, and press Save. Copy the `gk-…` key into your app.
+
+## Client keys: priority, scope, limits
+
+- **Priority.** A key's models are listed one per line, and the top line is tried first. With `model: "auto"`,
+  every request starts at the top and moves down only when a model times out, is rate limited, errors or is offline.
+  To change the order, reorder the lines and press Save. The next request uses the new order.
+- **Scope.** A key can only use the models in its own list. Naming any other model returns HTTP 403, and
+  `GET /v1/models` lists only that key's models.
+- **Rate limit.** Optional. "N requests per M minutes" per key, 0 means no limit. Over the limit returns HTTP 429.
+- **Disable / Delete.** Disable a key to cut off an app at once; Enable brings it back.
+
 ## Run
 
 ```
