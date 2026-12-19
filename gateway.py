@@ -48,6 +48,20 @@ PROVIDERS = {
     # claude/<model> use it. Models: claude/haiku, claude/sonnet, claude/opus.
     "claude": ("cli", "cli"),
 }
+
+def _extra_providers():
+    """Any OpenAI-compatible API, from .env: PROVIDER_<NAME>=<base url>|<api key>  (key optional for local servers).
+    e.g. PROVIDER_OPENAI=https://api.openai.com/v1|sk-…   PROVIDER_XAI=https://api.x.ai/v1|xai-…
+         PROVIDER_MISTRAL=https://api.mistral.ai/v1|…     PROVIDER_LMSTUDIO=http://localhost:1234/v1
+    Models are then "<name>/<model>", e.g. openai/gpt-4.1. A name already built in is replaced."""
+    for k, v in os.environ.items():
+        if k.startswith("PROVIDER_") and v.strip():
+            name = k.removeprefix("PROVIDER_").lower().replace("_", "-")
+            base, _, key = v.strip().partition("|")
+            PROVIDERS[name] = (base.strip().rstrip("/"), key.strip() or "local")
+
+
+_extra_providers()
 CLAUDE_BIN = os.environ.get("CLAUDE_BIN") or shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
 CLAUDE_TIMEOUT = float(os.environ.get("GATEWAY_CLAUDE_TIMEOUT", "120"))  # per step, on top of the key's timeout
 CLAUDE_SLOTS = asyncio.Semaphore(int(os.environ.get("GATEWAY_CLAUDE_PARALLEL", "2")))

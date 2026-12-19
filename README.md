@@ -34,6 +34,17 @@ OPENROUTER_API_KEY=...     # optional
 OLLAMA_URL=http://localhost:11434
 ```
 
+Any other OpenAI-compatible API (OpenAI, xAI Grok, Mistral, DeepSeek, vLLM, LM Studio, llama.cpp…), one line each:
+
+```
+PROVIDER_OPENAI=https://api.openai.com/v1|sk-...
+PROVIDER_XAI=https://api.x.ai/v1|xai-...
+PROVIDER_MISTRAL=https://api.mistral.ai/v1|...
+PROVIDER_LMSTUDIO=http://localhost:1234/v1          # local: no key needed
+```
+
+The name after `PROVIDER_` becomes the prefix: `openai/gpt-4.1`, `xai/grok-4`, `lmstudio/qwen3-8b`. Restart the gateway after editing `.env`.
+
 Keys and models: open `http://<pc>:4000/`, enter the admin key, create a key per app and list its
 models in fallback order, one per line, as `provider/model`:
 
