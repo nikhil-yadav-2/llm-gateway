@@ -63,7 +63,7 @@ async function api(path, opts = {}) {
   return r.json();
 }
 function saveAdmin() { admin = $('adminKey').value.trim(); try { localStorage.setItem('gwAdmin', admin); } catch {} load(); }
-const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 async function load() {
   try { await api('/admin/keys'); } catch { $('login').hidden = false; $('app').hidden = true; return; }
@@ -84,7 +84,7 @@ async function renderKeys() {
         <b style="font-size:15px">${esc(k.name)}</b>
         <span class="${k.enabled ? 'ok' : 'bad'}">${k.enabled ? 'enabled' : 'disabled'}</span>
       </div>
-      <div style="margin:8px 0"><code>${esc(k.key)}</code> <button class="ghost" onclick="navigator.clipboard.writeText('${esc(k.key)}')">copy</button></div>
+      <div style="margin:8px 0"><code>${esc(k.key)}</code> <button class="ghost" onclick="navigator.clipboard.writeText(this.previousElementSibling.textContent)">copy</button></div>
       <div class="grid">
         <div><label>Models, in fallback order (one per line, provider/model)</label>
           <textarea class="models">${esc(k.models.join('\n'))}</textarea>
@@ -97,7 +97,7 @@ async function renderKeys() {
           <div class="row" style="margin-top:14px">
             <button onclick="saveKey(this)">Save</button>
             <button class="ghost" onclick="toggleKey(this, ${k.enabled ? 0 : 1})">${k.enabled ? 'Disable' : 'Enable'}</button>
-            <button class="danger" onclick="deleteKey('${esc(k.name)}')">Delete</button>
+            <button class="danger" onclick="deleteKey(this.closest('.card').dataset.name)">Delete</button>
           </div></div>
       </div>
     </div>`).join('') || '<div class="card mut">No keys yet.</div>';

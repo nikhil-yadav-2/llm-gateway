@@ -24,7 +24,7 @@ App ──(Bearer gk-…)──> gateway :4000/v1 ──> groq/…  ──fails�
 
    Add provider keys too if you have them (see Configure).
 3. Start it: `uv run python gateway.py`
-4. Open the UI at `http://localhost:4000`, from another device use `http://<this machine's IP>:4000`, and enter the admin key.
+4. Open the UI at `http://localhost:4000` and enter the admin key. To use it from other devices, set `GATEWAY_HOST=0.0.0.0` in `.env` first.
 5. Create a client key: give it a name, pick models from the dropdown, and press Save. Copy the `gk-…` key into your app.
 
 ## Client keys: priority, scope, limits
@@ -40,7 +40,7 @@ App ──(Bearer gk-…)──> gateway :4000/v1 ──> groq/…  ──fails�
 ## Run
 
 ```
-uv run python gateway.py            # http://0.0.0.0:4000, UI at /
+uv run python gateway.py            # http://localhost:4000, UI at /
 ```
 
 As a service (starts on boot):
@@ -61,6 +61,7 @@ GROQ_API_KEY=...           # free: console.groq.com
 GEMINI_API_KEY=...         # free: aistudio.google.com
 OPENROUTER_API_KEY=...     # optional
 OLLAMA_URL=http://localhost:11434
+GATEWAY_HOST=0.0.0.0       # optional: open to your network (default: this machine only). Plain HTTP, trusted networks only.
 ```
 
 Any other OpenAI-compatible API (OpenAI, xAI Grok, Mistral, DeepSeek, vLLM, LM Studio, llama.cpp…), one line each:

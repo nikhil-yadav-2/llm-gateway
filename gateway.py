@@ -7,7 +7,7 @@ server error or connection error, fall back to the next one. Every request is lo
 Providers speak the OpenAI chat format (Groq, Gemini, Ollama, OpenRouter, ...), so the
 gateway only swaps the base URL, the API key and the model name.
 
-  uv run python gateway.py          # http://0.0.0.0:4000  (UI at /)
+  uv run python gateway.py          # http://localhost:4000  (UI at /); GATEWAY_HOST=0.0.0.0 to open it to the network
 """
 import asyncio
 import json
@@ -193,8 +193,11 @@ async def call_claude(name: str, body: dict, timeout: float) -> dict:
         try:
             out, err = await asyncio.wait_for(proc.communicate(claude_prompt(body).encode()), min(timeout, CLAUDE_TIMEOUT))
         except asyncio.TimeoutError:
-            proc.kill()
             raise TimeoutError(f"claude took over {min(timeout, CLAUDE_TIMEOUT):.0f}s")
+        finally:  # timeout or cancelled request: never leave a claude process behind
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
     try:
         d = json.loads(out)
     except ValueError:
@@ -269,6 +272,25 @@ async def complete(key: dict, body: dict) -> tuple[dict, list[dict]]:
 
 # ---------------------------------------------------------------- API
 
+async def json_object(request: Request) -> dict:
+    """The request body as a JSON object, or HTTP 400."""
+    try:
+        b = await request.json()
+    except ValueError:
+        raise HTTPException(400, "body must be JSON")
+    if not isinstance(b, dict):
+        raise HTTPException(400, "body must be a JSON object")
+    return b
+
+
+def local_ts(seconds_ago: float = 0) -> str:
+    """Timestamps are stored as local time 'YYYY-MM-DDTHH:MM:SS'; compare with the same format."""
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - seconds_ago))
+
+
+INFLIGHT: dict[str, int] = {}  # key name -> requests running now (counted by the rate limit)
+RATE_LOCK = asyncio.Lock()
+
 app = FastAPI(title="LLM gateway")
 
 
@@ -288,14 +310,21 @@ def admin(x_admin_key: str = Header("")):
 
 @app.post("/v1/chat/completions")
 async def chat(request: Request, key: dict = Depends(client_key)):
-    body = await request.json()
-    if key.get("rate_limit"):
-        since = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - key["rate_window_min"] * 60))
-        with db() as con:
-            used = con.execute("SELECT count(*) FROM requests WHERE key_name=? AND ts>=?", (key["name"], since)).fetchone()[0]
-        if used >= key["rate_limit"]:
-            raise HTTPException(429, f"rate limit for '{key['name']}': {key['rate_limit']} requests "
-                                     f"per {key['rate_window_min']} min")
+    body = await json_object(request)
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not msgs or not all(isinstance(m, dict) for m in msgs):
+        raise HTTPException(400, "messages must be a non-empty list of objects")  # the app's mistake: no model would help
+    if not isinstance(body.get("model", "auto"), str):
+        raise HTTPException(400, "model must be a string")
+    async with RATE_LOCK:  # check and reserve together, so simultaneous requests can't slip past the limit
+        if key.get("rate_limit"):
+            with db() as con:
+                used = con.execute("SELECT count(*) FROM requests WHERE key_name=? AND ts>=?",
+                                   (key["name"], local_ts(key["rate_window_min"] * 60))).fetchone()[0]
+            if used + INFLIGHT.get(key["name"], 0) >= key["rate_limit"]:
+                raise HTTPException(429, f"rate limit for '{key['name']}': {key['rate_limit']} requests "
+                                         f"per {key['rate_window_min']} min")
+        INFLIGHT[key["name"]] = INFLIGHT.get(key["name"], 0) + 1
     t = time.perf_counter()
     resp, attempts, err = None, [], None
     try:
@@ -303,11 +332,13 @@ async def chat(request: Request, key: dict = Depends(client_key)):
     except HTTPException as e:
         err = e
         attempts = e.detail.get("attempts", []) if isinstance(e.detail, dict) else []
+    finally:
+        INFLIGHT[key["name"]] -= 1
     usage = (resp or {}).get("usage") or {}
     with db() as con:
         con.execute("INSERT INTO requests (ts,key_name,requested,served_by,ok,latency_ms,prompt_tokens,"
                     "completion_tokens,attempts,error) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (time.strftime("%Y-%m-%dT%H:%M:%S"), key["name"], body.get("model") or "auto",
+                    (local_ts(), key["name"], body.get("model") or "auto",
                      resp and resp["model"], int(resp is not None), int((time.perf_counter() - t) * 1000),
                      usage.get("prompt_tokens"), usage.get("completion_tokens"), json.dumps(attempts),
                      err and json.dumps(err.detail, default=str)[:1000]))
@@ -333,10 +364,20 @@ def list_keys():
 @app.post("/admin/keys", dependencies=[Depends(admin)])
 async def save_key(request: Request):
     """Create or update a key: {name, models: [...], timeout_s?, enabled?, note?, rate_limit?, rate_window_min?}. New keys get a random secret."""
-    b = await request.json()
-    name = (b.get("name") or "").strip()
+    b = await json_object(request)
+    name = str(b.get("name") or "").strip()
     if not name:
         raise HTTPException(400, "name required")
+    if not isinstance(b.get("models", []), list) or not all(isinstance(m, str) for m in b.get("models", [])):
+        raise HTTPException(400, "models must be a list of 'provider/model' strings")
+    try:  # numbers: reject junk with a 400 instead of failing later
+        for f, lo in (("timeout_s", 1), ("rate_limit", 0), ("rate_window_min", 1)):
+            if f in b:
+                b[f] = float(b[f]) if f == "timeout_s" else int(b[f])
+                if b[f] < lo:
+                    raise ValueError(f"{f} must be at least {lo}")
+    except (TypeError, ValueError) as e:
+        raise HTTPException(400, f"bad number: {e}")
     for m in b.get("models", []):
         try:
             split(m)
@@ -402,7 +443,7 @@ def recent(limit: int = 100, key: str | None = None):
 def stats():
     """Per key and model: requests, success rate, average and p95 latency (last 7 days)."""
     with db() as con:
-        rows = con.execute("SELECT key_name, served_by, ok, latency_ms FROM requests WHERE ts > datetime('now','-7 days')").fetchall()
+        rows = con.execute("SELECT key_name, served_by, ok, latency_ms FROM requests WHERE ts > ?", (local_ts(7 * 86400),)).fetchall()
     groups: dict = {}
     for r in rows:
         groups.setdefault((r["key_name"], r["served_by"] or "(failed)"), []).append(r)
@@ -421,4 +462,5 @@ def ui():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host=os.environ.get("GATEWAY_HOST", "0.0.0.0"), port=int(os.environ.get("GATEWAY_PORT", "4000")))
+    # Default: this machine only. GATEWAY_HOST=0.0.0.0 in .env opens it to the network (plain HTTP: trusted networks only).
+    uvicorn.run(app, host=os.environ.get("GATEWAY_HOST") or "127.0.0.1", port=int(os.environ.get("GATEWAY_PORT", "4000")))
